@@ -6,17 +6,13 @@ Automated installation scripts for Odoo ERP and ZSH shell setup on Ubuntu/Debian
 
 ### 1. `odoo_install.sh` - Odoo ERP Installer
 
-Full-featured Odoo installer with interactive TUI menu.
+Minimal Odoo installer. Asks for the version, then installs everything.
 
 #### Features
 
-- **Interactive TUI Menu** - User-friendly whiptail-based interface
-- **Native or Docker Installation** - Choose your preferred method
-- **SMTP Email Configuration** - Optional email setup
-- **UFW Firewall Configuration** - Automatic firewall rules
+- **Single Prompt** - Pick the Odoo version; nothing else is asked
+- **Native Installation** - Installs Odoo directly on the system
 - Supports Odoo versions 12-19
-- Auto-generates configuration files
-- Creates helper scripts (start/stop/restart/logs)
 
 #### Prerequisites
 
@@ -31,83 +27,42 @@ chmod +x odoo_install.sh
 ./odoo_install.sh
 ```
 
-#### Interactive Menu Options
+#### Prompt
 
 | Screen | Options |
 |--------|---------|
-| Installation Type | Native / Docker |
 | Odoo Version | 12, 13, 14, 15, 16, 17, 18, 19 |
-| Basic Settings | PostgreSQL password, ports, master password |
-| Performance | Workers, log level, memory limits |
-| Email (Optional) | SMTP server, port, credentials |
-| Firewall (Optional) | UFW configuration |
 
-#### Installation Types
+Defaults are set at the top of the script (`OE_PASSWORD`, `OE_PORT`) — edit them
+there if you need different values.
 
-##### Native Installation
-- Installs directly on the system
-- PostgreSQL installed locally
+#### What It Installs
+
+- Odoo source cloned from the official repository
+- PostgreSQL locally, with a superuser role for the current user
 - Python dependencies via pip
-- Best for development/single server
-
-##### Docker Installation
-- Uses official Odoo Docker images
-- PostgreSQL in separate container
-- Easy to manage and update
-- Best for production/isolation
+- wkhtmltopdf (Odoo nightly build)
 
 #### Generated Files
 
 ```
-~/workspace/odoo{version}/
-├── odoo/                    # Odoo source (native only)
-├── docker-compose.yml       # Docker config (docker only)
-├── config/
-│   └── odoo{version}.conf   # Configuration file
-├── logs/
-│   └── odoo{version}.log    # Log file
-├── data/                    # Filestore/sessions
-├── start-odoo.sh            # Start script
-├── stop-odoo.sh             # Stop script
-├── restart-odoo.sh          # Restart script
-├── logs-odoo.sh             # View logs script
-└── shell-odoo.sh            # Docker shell (docker only)
+~/workspace/odoo{version}/odoo/            # Odoo source
+~/workspace/custom_addons/odoo{version}/   # Custom addons directory
 ```
 
-#### SMTP Configuration
-
-When enabled, configures:
-- SMTP Server (e.g., smtp.gmail.com)
-- SMTP Port (587/465/25)
-- SSL/TLS settings
-- Authentication credentials
-- From email address
-
-#### UFW Firewall Rules
-
-When enabled, automatically:
-- Allows SSH (prevents lockout)
-- Opens Odoo HTTP port
-- Opens Longpolling port
-- Enables UFW if not active
+No `odoo.conf` is generated — run Odoo with command-line options, or create
+your own config file and pass it with `-c`.
 
 #### Commands
 
 ```bash
 # Start Odoo
-~/workspace/odoo{version}/start-odoo.sh
+cd ~/workspace/odoo{version}/odoo
+python3 odoo-bin --http-port=8069 \
+  --addons-path=~/workspace/odoo{version}/odoo/addons,~/workspace/custom_addons/odoo{version}
 
 # Stop Odoo
-~/workspace/odoo{version}/stop-odoo.sh
-
-# Restart Odoo
-~/workspace/odoo{version}/restart-odoo.sh
-
-# View logs
-~/workspace/odoo{version}/logs-odoo.sh
-
-# Docker shell (docker only)
-~/workspace/odoo{version}/shell-odoo.sh
+pkill -f odoo-bin
 ```
 
 ---
@@ -147,7 +102,6 @@ chmod +x zsh_install.sh
 | wget | Downloading packages |
 | sudo | Administrative tasks |
 | whiptail | Interactive menus (auto-installed) |
-| docker | Docker installation (auto-installed) |
 
 ## Tested On
 
@@ -158,20 +112,8 @@ chmod +x zsh_install.sh
 
 ### Common Issues
 
-1. **Port already in use**: Change HTTP port during installation
-2. **Memory errors**: Increase memory limits or reduce workers
-3. **Docker permission denied**: Log out and back in after install
-4. **UFW blocks connection**: Check `sudo ufw status`
-
-### View Logs
-
-```bash
-# Native
-tail -100 ~/workspace/odoo{version}/logs/odoo{version}.log
-
-# Docker
-docker compose logs -f odoo
-```
+1. **Port already in use**: Start Odoo with a different `--http-port`
+2. **PostgreSQL auth failure**: The role password is `OE_PASSWORD` from the script (default `admin`)
 
 ## License
 
