@@ -83,6 +83,7 @@ missing.
 - Python dependencies into a uv venv (or the pyenv Python)
 - nodejs, npm and rtlcss (right-to-left language support)
 - wkhtmltopdf (distro package, falling back to Odoo's nightly build on x86_64)
+- An `odoo.conf` with a generated master password
 - A systemd service that starts Odoo on boot
 
 #### Generated Files
@@ -91,15 +92,36 @@ Under the install user's home:
 
 ```
 ~/workspace/odoo{version}/odoo/            # Odoo source
+~/workspace/odoo{version}/odoo.conf        # Configuration
 ~/workspace/odoo{version}/venv/            # Virtualenv (uv path only)
 ~/workspace/custom_addons/odoo{version}/   # Custom addons directory
 ```
 
 Plus `/etc/systemd/system/odoo{version}.service`.
 
-No `odoo.conf` is generated — the ports and addons path are baked into the
-service's `ExecStart` line. To use a config file, write your own and add
-`-c /path/to/odoo.conf` there.
+#### Configuration
+
+The script generates `~/workspace/odoo{version}/odoo.conf` (mode 640, owned by
+the install user) and the service runs `odoo-bin -c` against it. To change ports,
+addons paths, workers or database settings, edit that file and restart:
+
+```bash
+sudo systemctl restart odoo{version}
+```
+
+No `daemon-reload` is needed — the unit itself doesn't change.
+
+A random 24-character **master password** is generated and printed at the end of
+the install. It is stored as `admin_passwd` in the config and is required to
+create, duplicate or drop databases. Save it.
+
+Re-running the installer keeps an existing `odoo.conf` untouched, so your edits
+and master password survive.
+
+Two settings to review before going public:
+
+- `list_db = False` once your database exists, to hide the database manager
+- `proxy_mode = True` if you put nginx or another reverse proxy in front
 
 #### Service
 
@@ -121,8 +143,7 @@ To run in the foreground instead, stop the service first:
 sudo systemctl stop odoo{version}
 sudo -u <odoo-user> -H bash          # only if installed under another user
 cd ~/workspace/odoo{version}/odoo
-~/workspace/odoo{version}/venv/bin/python odoo-bin --http-port=8069 \
-  --addons-path=~/workspace/odoo{version}/odoo/addons,~/workspace/custom_addons/odoo{version}
+~/workspace/odoo{version}/venv/bin/python odoo-bin -c ~/workspace/odoo{version}/odoo.conf
 ```
 
 The exact commands for your install are printed at the end of the script.

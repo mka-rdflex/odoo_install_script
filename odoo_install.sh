@@ -13,7 +13,8 @@ set -e
 #   3. Python manager (pyenv or uv) - only when the version needs an older
 #      Python than the system one (Odoo 12-16)
 #
-# A systemd service is installed so Odoo starts on boot.
+# An odoo.conf and a systemd service are generated automatically, so Odoo
+# starts on boot and its settings live in one editable file.
 # Everything else uses the defaults below.
 # =============================================================================
 
@@ -37,6 +38,8 @@ REQUIRED_PY=""
 VENV_DIR=""
 START_PYTHON="python3"
 SERVICE_NAME=""
+OE_CONFIG_FILE=""
+OE_MASTER_PW=""
 
 # =============================================================================
 # Helper Functions
@@ -433,7 +436,70 @@ install_odoo() {
         exit 1
     }
 
+    generate_odoo_config
     install_systemd_service
+}
+
+generate_odoo_config() {
+    OE_CONFIG_FILE="$OE_HOME_EXT/odoo.conf"
+
+    if run_as_oe "test -f $OE_CONFIG_FILE"; then
+        echo -e "\n---- Keeping the existing $OE_CONFIG_FILE ----"
+        return 0
+    fi
+
+    echo -e "\n---- Generating $OE_CONFIG_FILE ----"
+
+    # Alphanumeric only: '%' has a special meaning to Odoo's config parser
+    OE_MASTER_PW=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)
+
+    run_as_oe "cat > $OE_CONFIG_FILE" << EOF
+[options]
+; ---------------------------------------------------------------------------
+; Odoo ${version}
+; Edit this file, then: sudo systemctl restart odoo${version}
+; ---------------------------------------------------------------------------
+
+; Master password - required to create, duplicate or drop databases
+admin_passwd = ${OE_MASTER_PW}
+
+; Where Odoo looks for modules. Add your own paths here, comma separated.
+addons_path = ${OE_HOME_EXT}/odoo/addons,${CUSTOM}
+
+; Filestore and sessions
+data_dir = ${OE_HOME}/.local/share/Odoo
+
+; Database. Left unset, Odoo uses the local socket as the '${OE_USER}' role,
+; so no password is needed. Uncomment these only for a remote database.
+; db_host = 127.0.0.1
+; db_port = 5432
+; db_user = ${OE_USER}
+; db_password = ${OE_PASSWORD}
+db_name = False
+db_filter = .*
+
+; Web server
+http_port = ${OE_PORT}
+http_interface = 0.0.0.0
+; Set to True when running behind nginx or another reverse proxy
+proxy_mode = False
+
+; Set to False once your database exists, to hide the database manager
+list_db = True
+
+; Performance. workers = 0 runs a single process; on a multi-core server try
+; (cores * 2) + 1.
+workers = 0
+max_cron_threads = 2
+limit_time_cpu = 600
+limit_time_real = 1200
+
+; Logging goes to the systemd journal: sudo journalctl -u odoo${version} -f
+log_level = info
+EOF
+
+    run_as_oe "chmod 640 $OE_CONFIG_FILE"
+    echo "Configuration file created."
 }
 
 install_systemd_service() {
@@ -455,7 +521,7 @@ Type=simple
 User=${OE_USER}
 Group=${oe_group}
 WorkingDirectory=${OE_HOME_EXT}/odoo
-ExecStart=${START_PYTHON} ${OE_HOME_EXT}/odoo/odoo-bin --http-port=${OE_PORT} --addons-path=${OE_HOME_EXT}/odoo/addons,${CUSTOM}
+ExecStart=${START_PYTHON} ${OE_HOME_EXT}/odoo/odoo-bin -c ${OE_CONFIG_FILE}
 KillMode=mixed
 Restart=on-failure
 RestartSec=5
@@ -494,7 +560,17 @@ show_completion() {
     else
         echo "  - Python:        $START_PYTHON"
     fi
+    echo "  - Config file:   $OE_CONFIG_FILE"
     echo "  - Service:       /etc/systemd/system/${SERVICE_NAME}.service"
+    echo ""
+    if [ -n "$OE_MASTER_PW" ]; then
+        echo "MASTER PASSWORD: $OE_MASTER_PW"
+        echo "  Needed to create or drop databases. Save it - it is also in the"
+        echo "  config file as admin_passwd."
+        echo ""
+    fi
+    echo "To change ports, addons paths or database settings, edit"
+    echo "$OE_CONFIG_FILE and then restart the service."
     echo ""
     echo "Service commands:"
     echo "  Status:   sudo systemctl status $SERVICE_NAME"
@@ -509,9 +585,7 @@ show_completion() {
     if [ "$OE_USER" != "$INVOKING_USER" ]; then
         echo "  sudo -u $OE_USER -H bash"
     fi
-    echo "  cd $OE_HOME_EXT/odoo && $START_PYTHON odoo-bin \\"
-    echo "    --http-port=$OE_PORT \\"
-    echo "    --addons-path=$OE_HOME_EXT/odoo/addons,$CUSTOM"
+    echo "  cd $OE_HOME_EXT/odoo && $START_PYTHON odoo-bin -c $OE_CONFIG_FILE"
     if [ -n "$VENV_DIR" ]; then
         echo ""
         echo "  Activate venv: source $VENV_DIR/bin/activate"
