@@ -21,8 +21,12 @@ set -e
 INVOKING_USER=$(whoami)
 
 # Defaults
-OE_PASSWORD="admin"
 OE_PORT="8069"
+
+# Password for the PostgreSQL role. Unused day to day - Odoo reaches the
+# database over the local socket with peer authentication - but it matters if
+# you ever switch to a TCP connection, so it is generated rather than fixed.
+OE_PASSWORD=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)
 
 # Python version each Odoo release needs. Empty means the system Python is fine.
 PY_FOR_12_14="3.6"
@@ -81,12 +85,22 @@ check_whiptail() {
 # =============================================================================
 
 select_user() {
-    local choice
-    choice=$(whiptail --title "Installation User" --menu \
+    local choice="new"
+
+    # Odoo must not run as root, and installing into /root is not what anyone
+    # wants, so when the script is run as root only the new-user path is offered.
+    if [ "$INVOKING_USER" = "root" ]; then
+        whiptail --title "Installation User" --msgbox \
+"This script is running as root.
+
+Odoo should not run as root, so a dedicated user will be created for it." 12 70
+    else
+        choice=$(whiptail --title "Installation User" --menu \
 "Which user should own the Odoo installation?" 15 70 2 \
 "current" "Use the current user ($INVOKING_USER)" \
 "new" "Create a new user" \
 3>&1 1>&2 2>&3) || exit 1
+    fi
 
     if [ "$choice" = "current" ]; then
         OE_USER="$INVOKING_USER"
@@ -401,9 +415,11 @@ install_wkhtmltopdf() {
 install_odoo() {
     echo -e "\n---- Starting Installation ----"
 
-    # Update Server
+    # Refresh the package lists first: on a fresh server image they are often
+    # empty or stale, and every apt-get install below would fail
     echo -e "\n---- Update Server ----"
-    sudo apt install -y libpq-dev
+    sudo apt-get update
+    sudo apt-get install -y libpq-dev
 
     # Install PostgreSQL
     echo -e "\n---- Installing PostgreSQL ----"
@@ -429,12 +445,17 @@ install_odoo() {
 
     install_wkhtmltopdf
 
-    # Clone Odoo
+    # Clone Odoo. Skipped when the source is already there, so the script can be
+    # re-run after a failure without dying on "destination path already exists".
     echo -e "\n==== Installing ODOO Server ===="
-    run_as_oe "cd $OE_HOME_EXT && git clone --depth 1 --branch $f_version https://www.github.com/odoo/odoo" || {
-        echo "Error: Failed to clone Odoo."
-        exit 1
-    }
+    if run_as_oe "test -d $OE_HOME_EXT/odoo/.git"; then
+        echo "Odoo source already present at $OE_HOME_EXT/odoo, skipping clone."
+    else
+        run_as_oe "cd $OE_HOME_EXT && git clone --depth 1 --branch $f_version https://github.com/odoo/odoo" || {
+            echo "Error: Failed to clone Odoo."
+            exit 1
+        }
+    fi
 
     generate_odoo_config
     install_systemd_service
