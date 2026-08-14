@@ -48,11 +48,17 @@ command_exists() {
 
 # Runs a command as the Odoo user. Falls back to a plain shell when the Odoo
 # user is the one running the script.
+#
+# Always starts in the Odoo user's home: the directory the script was launched
+# from is often unreadable to that user (home directories are mode 750 on
+# Ubuntu), and tools that search upwards from the working directory - uv looking
+# for uv.toml, git looking for a repository - fail with a permission error
+# rather than simply finding nothing.
 run_as_oe() {
     if [ "$OE_USER" = "$INVOKING_USER" ]; then
-        bash -c "$1"
+        bash -c "cd '$OE_HOME' && $1"
     else
-        sudo -u "$OE_USER" -H bash -c "$1"
+        sudo -u "$OE_USER" -H bash -c "cd '$OE_HOME' && $1"
     fi
 }
 
@@ -218,13 +224,13 @@ create_uv_venv() {
 
     echo -e "\n---- Creating virtual environment with uv ----"
     if [ -n "$py_version" ]; then
-        run_as_oe "$UV_BIN venv --python $py_version $VENV_DIR" || {
+        run_as_oe "$UV_BIN venv --no-config --python $py_version $VENV_DIR" || {
             echo "Error: uv could not provide Python $py_version."
             echo "Re-run the script and choose pyenv instead."
             exit 1
         }
     else
-        run_as_oe "$UV_BIN venv $VENV_DIR" || {
+        run_as_oe "$UV_BIN venv --no-config $VENV_DIR" || {
             echo "Error: failed to create virtual environment."
             exit 1
         }
@@ -324,7 +330,7 @@ install_requirements() {
     }
 
     if [ -n "$VENV_DIR" ]; then
-        run_as_oe "$UV_BIN pip install --python $VENV_DIR/bin/python -r $requirements_file" || {
+        run_as_oe "$UV_BIN pip install --no-config --python $VENV_DIR/bin/python -r $requirements_file" || {
             echo "Error: Failed to install Python packages."
             rm -f "$requirements_file"
             exit 1
