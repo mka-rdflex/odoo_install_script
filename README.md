@@ -10,7 +10,8 @@ Minimal Odoo installer. Asks for the version, then installs everything.
 
 #### Features
 
-- **Minimal Prompts** - Odoo version, plus the Python manager when an older Python is needed
+- **Minimal Prompts** - Install user and Odoo version, plus the Python manager when an older Python is needed
+- **Dedicated User** - Install under the current user or create a new one for Odoo
 - **uv Virtualenv** - Dependencies are isolated in a venv, never installed system-wide
 - **Native Installation** - Installs Odoo directly on the system
 - Supports Odoo versions 12-19
@@ -32,11 +33,23 @@ chmod +x odoo_install.sh
 
 | Screen | Options | When |
 |--------|---------|------|
+| Installation User | current user / new user | Always |
 | Odoo Version | 12, 13, 14, 15, 16, 17, 18, 19 | Always |
 | Python Manager | pyenv / uv | Only for Odoo 12-14 |
 
 Defaults are set at the top of the script (`OE_PASSWORD`, `OE_PORT`,
 `OLD_PY_VERSION`) — edit them there if you need different values.
+
+#### Installation User
+
+- **current** — everything is installed under the user running the script.
+- **new** — you enter a username and the script creates it with
+  `adduser --system --shell=/bin/bash`, then installs everything under that
+  user's home. If the name already exists, it asks whether to install under
+  that existing user instead.
+
+Either way the PostgreSQL superuser role is created with that same name, and
+uv/pyenv, the virtualenv, and the Odoo clone all live in that user's home.
 
 #### Python Environment
 
@@ -54,11 +67,13 @@ just creates the venv with `uv venv`. uv is installed automatically if missing.
 #### What It Installs
 
 - Odoo source cloned from the official repository
-- PostgreSQL locally, with a superuser role for the current user
+- PostgreSQL locally, with a superuser role for the install user
 - Python dependencies into a uv venv (or the pyenv Python)
 - wkhtmltopdf (Odoo nightly build)
 
 #### Generated Files
+
+Under the install user's home:
 
 ```
 ~/workspace/odoo{version}/odoo/            # Odoo source
@@ -77,11 +92,14 @@ cd ~/workspace/odoo{version}/odoo
 ~/workspace/odoo{version}/venv/bin/python odoo-bin --http-port=8069 \
   --addons-path=~/workspace/odoo{version}/odoo/addons,~/workspace/custom_addons/odoo{version}
 
-# Start Odoo (pyenv path - use plain python3)
-cd ~/workspace/odoo{version}/odoo && python3 odoo-bin --http-port=8069 ...
+# Start Odoo (pyenv path - use the pyenv interpreter)
+~/.pyenv/versions/3.6.15/bin/python odoo-bin --http-port=8069 ...
 
 # Stop Odoo
 pkill -f odoo-bin
+
+# If Odoo was installed under a different user
+sudo -u <odoo-user> -H bash
 ```
 
 The exact start command for your install is printed at the end of the script.
