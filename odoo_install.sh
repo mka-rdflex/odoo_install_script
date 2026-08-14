@@ -18,7 +18,14 @@ set -e
 # Everything else uses the defaults below.
 # =============================================================================
 
-INVOKING_USER=$(whoami)
+# Who the script is really running as, and who is asking for the install. They
+# differ under sudo: the shell is root, but the person is $SUDO_USER, and
+# "install for the current user" should mean them - not root.
+ACTUAL_USER=$(id -un)
+INVOKING_USER="$ACTUAL_USER"
+if [ "$ACTUAL_USER" = "root" ] && [ -n "$SUDO_USER" ] && [ "$SUDO_USER" != "root" ]; then
+    INVOKING_USER="$SUDO_USER"
+fi
 
 # Defaults
 OE_PORT="8069"
@@ -62,7 +69,10 @@ command_exists() {
 # for uv.toml, git looking for a repository - fail with a permission error
 # rather than simply finding nothing.
 run_as_oe() {
-    if [ "$OE_USER" = "$INVOKING_USER" ]; then
+    # Compared against the real shell user, not $INVOKING_USER: under sudo the
+    # shell is root, so the work still has to be handed to the Odoo user or
+    # every file it creates would end up owned by root.
+    if [ "$OE_USER" = "$ACTUAL_USER" ]; then
         bash -c "cd '$OE_HOME' && $1"
     else
         sudo -u "$OE_USER" -H bash -c "cd '$OE_HOME' && $1"
@@ -88,7 +98,8 @@ select_user() {
     local choice="new"
 
     # Odoo must not run as root, and installing into /root is not what anyone
-    # wants, so when the script is run as root only the new-user path is offered.
+    # wants, so a real root login only gets the new-user path. Running through
+    # sudo is fine: $INVOKING_USER is the person behind it, not root.
     if [ "$INVOKING_USER" = "root" ]; then
         whiptail --title "Installation User" --msgbox \
 "This script is running as root.
