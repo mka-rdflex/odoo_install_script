@@ -18,11 +18,22 @@ set -e
 # Everything else uses the defaults below.
 # =============================================================================
 
-INVOKING_USER=$(whoami)
+# Who the script is really running as, and who is asking for the install. They
+# differ under sudo: the shell is root, but the person is $SUDO_USER, and
+# "install for the current user" should mean them - not root.
+ACTUAL_USER=$(id -un)
+INVOKING_USER="$ACTUAL_USER"
+if [ "$ACTUAL_USER" = "root" ] && [ -n "$SUDO_USER" ] && [ "$SUDO_USER" != "root" ]; then
+    INVOKING_USER="$SUDO_USER"
+fi
 
 # Defaults
-OE_PASSWORD="admin"
 OE_PORT="8069"
+
+# Password for the PostgreSQL role. Unused day to day - Odoo reaches the
+# database over the local socket with peer authentication - but it matters if
+# you ever switch to a TCP connection, so it is generated rather than fixed.
+OE_PASSWORD=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)
 
 # Python version each Odoo release needs. Empty means the system Python is fine.
 PY_FOR_12_14="3.6"
@@ -58,7 +69,10 @@ command_exists() {
 # for uv.toml, git looking for a repository - fail with a permission error
 # rather than simply finding nothing.
 run_as_oe() {
-    if [ "$OE_USER" = "$INVOKING_USER" ]; then
+    # Compared against the real shell user, not $INVOKING_USER: under sudo the
+    # shell is root, so the work still has to be handed to the Odoo user or
+    # every file it creates would end up owned by root.
+    if [ "$OE_USER" = "$ACTUAL_USER" ]; then
         bash -c "cd '$OE_HOME' && $1"
     else
         sudo -u "$OE_USER" -H bash -c "cd '$OE_HOME' && $1"
@@ -81,12 +95,23 @@ check_whiptail() {
 # =============================================================================
 
 select_user() {
-    local choice
-    choice=$(whiptail --title "Installation User" --menu \
+    local choice="new"
+
+    # Odoo must not run as root, and installing into /root is not what anyone
+    # wants, so a real root login only gets the new-user path. Running through
+    # sudo is fine: $INVOKING_USER is the person behind it, not root.
+    if [ "$INVOKING_USER" = "root" ]; then
+        whiptail --title "Installation User" --msgbox \
+"This script is running as root.
+
+Odoo should not run as root, so a dedicated user will be created for it." 12 70
+    else
+        choice=$(whiptail --title "Installation User" --menu \
 "Which user should own the Odoo installation?" 15 70 2 \
 "current" "Use the current user ($INVOKING_USER)" \
 "new" "Create a new user" \
 3>&1 1>&2 2>&3) || exit 1
+    fi
 
     if [ "$choice" = "current" ]; then
         OE_USER="$INVOKING_USER"
@@ -401,9 +426,11 @@ install_wkhtmltopdf() {
 install_odoo() {
     echo -e "\n---- Starting Installation ----"
 
-    # Update Server
+    # Refresh the package lists first: on a fresh server image they are often
+    # empty or stale, and every apt-get install below would fail
     echo -e "\n---- Update Server ----"
-    sudo apt install -y libpq-dev
+    sudo apt-get update
+    sudo apt-get install -y libpq-dev
 
     # Install PostgreSQL
     echo -e "\n---- Installing PostgreSQL ----"
@@ -429,12 +456,17 @@ install_odoo() {
 
     install_wkhtmltopdf
 
-    # Clone Odoo
+    # Clone Odoo. Skipped when the source is already there, so the script can be
+    # re-run after a failure without dying on "destination path already exists".
     echo -e "\n==== Installing ODOO Server ===="
-    run_as_oe "cd $OE_HOME_EXT && git clone --depth 1 --branch $f_version https://www.github.com/odoo/odoo" || {
-        echo "Error: Failed to clone Odoo."
-        exit 1
-    }
+    if run_as_oe "test -d $OE_HOME_EXT/odoo/.git"; then
+        echo "Odoo source already present at $OE_HOME_EXT/odoo, skipping clone."
+    else
+        run_as_oe "cd $OE_HOME_EXT && git clone --depth 1 --branch $f_version https://github.com/odoo/odoo" || {
+            echo "Error: Failed to clone Odoo."
+            exit 1
+        }
+    fi
 
     generate_odoo_config
     install_systemd_service
