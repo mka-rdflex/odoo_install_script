@@ -11,8 +11,9 @@ set -e
 #   1. Installation user (current user or a newly created one)
 #   2. Odoo version
 #   3. Python manager (pyenv or uv) - only when the version needs an older
-#      Python than the system one (Odoo < 15)
+#      Python than the system one (Odoo 12-16)
 #
+# A systemd service is installed so Odoo starts on boot.
 # Everything else uses the defaults below.
 # =============================================================================
 
@@ -22,16 +23,20 @@ INVOKING_USER=$(whoami)
 OE_PASSWORD="admin"
 OE_PORT="8069"
 
-# Python version required by Odoo < 15
-OLD_PY_VERSION="3.6"
+# Python version each Odoo release needs. Empty means the system Python is fine.
+PY_FOR_12_14="3.6"
+PY_FOR_15="3.9"
+PY_FOR_16="3.10"
 
 # Set during execution
 OE_USER="$INVOKING_USER"
 OE_HOME="/home/$INVOKING_USER"
 CREATE_USER="no"
 PYTHON_MANAGER="uv"
+REQUIRED_PY=""
 VENV_DIR=""
 START_PYTHON="python3"
+SERVICE_NAME=""
 
 # =============================================================================
 # Helper Functions
@@ -127,17 +132,39 @@ select_version() {
     f_version="${version}.0"
 }
 
+# Decides whether this Odoo release can run on the system Python.
+resolve_required_python() {
+    case "$version" in
+        12|13|14) REQUIRED_PY="$PY_FOR_12_14" ;;
+        15)       REQUIRED_PY="$PY_FOR_15" ;;
+        16)       REQUIRED_PY="$PY_FOR_16" ;;
+        *)        REQUIRED_PY="" ;;
+    esac
+}
+
 select_python_manager() {
-    # Only asked when a different Python version is needed (Odoo < 15).
-    [ "$version" -lt 15 ] || return 0
+    # Only asked when a different Python version is needed.
+    [ -n "$REQUIRED_PY" ] || return 0
 
-    PYTHON_MANAGER=$(whiptail --title "Python Version Manager" --menu \
-"Odoo $version needs Python $OLD_PY_VERSION, not the system Python.
+    local prompt="Odoo $version needs Python $REQUIRED_PY, not the system Python.
 
-How should it be installed?" 16 70 2 \
-"pyenv" "Build Python $OLD_PY_VERSION from source" \
-"uv" "Fetch Python $OLD_PY_VERSION with uv (needs uv support)" \
+How should it be installed?"
+
+    if [ "$version" -lt 15 ]; then
+        # uv cannot fetch Python 3.6 - it only ships builds from 3.8 up
+        prompt="$prompt
+
+Note: uv only works here if Python $REQUIRED_PY is already on this machine."
+        PYTHON_MANAGER=$(whiptail --title "Python Version Manager" --menu "$prompt" 18 70 2 \
+"pyenv" "Build Python $REQUIRED_PY from source (recommended)" \
+"uv" "Use an existing Python $REQUIRED_PY via uv" \
 3>&1 1>&2 2>&3) || exit 1
+    else
+        PYTHON_MANAGER=$(whiptail --title "Python Version Manager" --menu "$prompt" 16 70 2 \
+"uv" "Fetch Python $REQUIRED_PY with uv (recommended)" \
+"pyenv" "Build Python $REQUIRED_PY from source" \
+3>&1 1>&2 2>&3) || exit 1
+    fi
 }
 
 # =============================================================================
@@ -208,7 +235,9 @@ create_uv_venv() {
 }
 
 setup_pyenv() {
-    echo -e "\n---- Installing Python $OLD_PY_VERSION via pyenv ----"
+    local py_version=$1
+
+    echo -e "\n---- Installing Python $py_version via pyenv ----"
 
     # Build dependencies
     sudo apt install -y make build-essential libssl-dev zlib1g-dev \
@@ -253,15 +282,15 @@ EOF
     fi
 
     run_as_oe "PYENV_ROOT=$pyenv_root $pyenv_bin --version"
-    run_as_oe "PYENV_ROOT=$pyenv_root $pyenv_bin install -s $OLD_PY_VERSION"
-    run_as_oe "cd $OE_HOME_EXT && PYENV_ROOT=$pyenv_root $pyenv_bin local $OLD_PY_VERSION"
+    run_as_oe "PYENV_ROOT=$pyenv_root $pyenv_bin install -s $py_version"
+    run_as_oe "cd $OE_HOME_EXT && PYENV_ROOT=$pyenv_root $pyenv_bin local $py_version"
 
-    # Resolve the exact version that got installed (e.g. 3.6 -> 3.6.15)
+    # Resolve the exact version that got installed (e.g. 3.10 -> 3.10.13)
     local resolved
-    resolved=$(run_as_oe "PYENV_ROOT=$pyenv_root $pyenv_bin versions --bare | grep '^${OLD_PY_VERSION}' | tail -1")
+    resolved=$(run_as_oe "PYENV_ROOT=$pyenv_root $pyenv_bin versions --bare | grep '^${py_version}' | tail -1")
 
     if [ -z "$resolved" ]; then
-        echo "Error: Python $OLD_PY_VERSION was not installed by pyenv."
+        echo "Error: Python $py_version was not installed by pyenv."
         exit 1
     fi
 
@@ -270,15 +299,13 @@ EOF
 }
 
 setup_python_env() {
-    if [ "$version" -lt 15 ]; then
-        if [ "$PYTHON_MANAGER" = "pyenv" ]; then
-            setup_pyenv
-        else
-            create_uv_venv "$OLD_PY_VERSION"
-        fi
-    else
+    if [ -z "$REQUIRED_PY" ]; then
         # System Python is fine - just create a venv with uv
         create_uv_venv ""
+    elif [ "$PYTHON_MANAGER" = "pyenv" ]; then
+        setup_pyenv "$REQUIRED_PY"
+    else
+        create_uv_venv "$REQUIRED_PY"
     fi
 }
 
@@ -329,21 +356,28 @@ setup_directories() {
 install_wkhtmltopdf() {
     echo -e "\n---- Installing wkhtmltopdf ----"
 
-    detect_wkhtmltopdf_package() {
-        if [ -f /etc/os-release ]; then
-            . /etc/os-release
-            case "$VERSION_CODENAME" in
-                jammy|kinetic|lunar|mantic|noble) echo "odoo-wkhtmltopdf-ubuntu-jammy-x86_64-0.13.0-nightly.deb" ;;
-                focal) echo "odoo-wkhtmltopdf-ubuntu-focal-x86_64-0.13.0-nightly.deb" ;;
-                *) echo "odoo-wkhtmltopdf-ubuntu-jammy-x86_64-0.13.0-nightly.deb" ;;
-            esac
-        else
-            echo "odoo-wkhtmltopdf-ubuntu-jammy-x86_64-0.13.0-nightly.deb"
-        fi
-    }
+    # The distro package works on every architecture, so try it first
+    if sudo apt-get install -y wkhtmltopdf; then
+        echo "wkhtmltopdf installed from the distro repositories."
+        return 0
+    fi
 
-    local pkg
-    pkg=$(detect_wkhtmltopdf_package)
+    # Fall back to Odoo's nightly build, which is only published for x86_64
+    local arch
+    arch=$(dpkg --print-architecture 2>/dev/null || uname -m)
+
+    if [ "$arch" != "amd64" ] && [ "$arch" != "x86_64" ]; then
+        echo "Warning: no wkhtmltopdf package available for $arch. PDF reports will not work."
+        return 0
+    fi
+
+    local codename="jammy"
+    if [ -f /etc/os-release ]; then
+        . /etc/os-release
+        [ "$VERSION_CODENAME" = "focal" ] && codename="focal"
+    fi
+
+    local pkg="odoo-wkhtmltopdf-ubuntu-${codename}-x86_64-0.13.0-nightly.deb"
     local url="https://github.com/odoo/wkhtmltopdf/releases/download/nightly/$pkg"
     local tmp_pkg="/tmp/$pkg"
 
@@ -351,7 +385,7 @@ install_wkhtmltopdf() {
         sudo dpkg -i "$tmp_pkg" || sudo apt-get install -f -y
         rm -f "$tmp_pkg"
     else
-        echo "Warning: Failed to download wkhtmltopdf."
+        echo "Warning: Failed to download wkhtmltopdf. PDF reports will not work."
     fi
 }
 
@@ -379,6 +413,11 @@ install_odoo() {
     # Install Python requirements
     install_requirements
 
+    # rtlcss is needed for right-to-left language support
+    echo -e "\n---- Installing nodeJS, npm and rtlcss ----"
+    sudo apt-get install -y nodejs npm
+    sudo npm install -g rtlcss || echo "Warning: rtlcss install failed. RTL languages will not render correctly."
+
     install_wkhtmltopdf
 
     # Clone Odoo
@@ -387,6 +426,49 @@ install_odoo() {
         echo "Error: Failed to clone Odoo."
         exit 1
     }
+
+    install_systemd_service
+}
+
+install_systemd_service() {
+    SERVICE_NAME="odoo${version}"
+
+    echo -e "\n---- Installing systemd service ----"
+
+    local oe_group
+    oe_group=$(id -gn "$OE_USER")
+
+    sudo tee "/etc/systemd/system/${SERVICE_NAME}.service" > /dev/null << EOF
+[Unit]
+Description=Odoo ${version}
+Requires=postgresql.service
+After=network.target postgresql.service
+
+[Service]
+Type=simple
+User=${OE_USER}
+Group=${oe_group}
+WorkingDirectory=${OE_HOME_EXT}/odoo
+ExecStart=${START_PYTHON} ${OE_HOME_EXT}/odoo/odoo-bin --http-port=${OE_PORT} --addons-path=${OE_HOME_EXT}/odoo/addons,${CUSTOM}
+KillMode=mixed
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    sudo systemctl daemon-reload
+    sudo systemctl enable "$SERVICE_NAME"
+
+    if sudo systemctl start "$SERVICE_NAME"; then
+        echo "Service ${SERVICE_NAME} started and enabled on boot."
+    else
+        echo "Warning: ${SERVICE_NAME} failed to start."
+        echo "Check the logs with: sudo journalctl -u ${SERVICE_NAME} -n 50"
+    fi
 }
 
 show_completion() {
@@ -406,19 +488,27 @@ show_completion() {
     else
         echo "  - Python:        $START_PYTHON"
     fi
+    echo "  - Service:       /etc/systemd/system/${SERVICE_NAME}.service"
     echo ""
-    echo "Commands:"
+    echo "Service commands:"
+    echo "  Status:   sudo systemctl status $SERVICE_NAME"
+    echo "  Start:    sudo systemctl start $SERVICE_NAME"
+    echo "  Stop:     sudo systemctl stop $SERVICE_NAME"
+    echo "  Restart:  sudo systemctl restart $SERVICE_NAME"
+    echo "  Logs:     sudo journalctl -u $SERVICE_NAME -f"
+    echo "  Disable:  sudo systemctl disable --now $SERVICE_NAME"
+    echo ""
+    echo "Run in the foreground instead:"
+    echo "  sudo systemctl stop $SERVICE_NAME"
     if [ "$OE_USER" != "$INVOKING_USER" ]; then
-        echo "  Shell:    sudo -u $OE_USER -H bash"
-        echo ""
+        echo "  sudo -u $OE_USER -H bash"
     fi
-    echo "  Start:    cd $OE_HOME_EXT/odoo && $START_PYTHON odoo-bin \\"
-    echo "              --http-port=$OE_PORT \\"
-    echo "              --addons-path=$OE_HOME_EXT/odoo/addons,$CUSTOM"
-    echo "  Stop:     pkill -f odoo-bin"
+    echo "  cd $OE_HOME_EXT/odoo && $START_PYTHON odoo-bin \\"
+    echo "    --http-port=$OE_PORT \\"
+    echo "    --addons-path=$OE_HOME_EXT/odoo/addons,$CUSTOM"
     if [ -n "$VENV_DIR" ]; then
         echo ""
-        echo "  Activate: source $VENV_DIR/bin/activate"
+        echo "  Activate venv: source $VENV_DIR/bin/activate"
     fi
     echo ""
     echo "Access Odoo at: http://localhost:$OE_PORT"
@@ -433,6 +523,7 @@ main() {
     check_whiptail
     select_user
     select_version
+    resolve_required_python
     select_python_manager
     create_odoo_user
     setup_directories
