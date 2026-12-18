@@ -12,6 +12,10 @@ set -e
 #   2. Odoo version
 #   3. Python manager (pyenv or uv) - only when the version needs an older
 #      Python than the system one (Odoo 12-16)
+#   4. nginx with HTTPS and a firewall (optional, off by default)
+#   5. The odoo.conf settings that differ between servers: port, master
+#      password, database manager, database filter, workers (behind nginx)
+#   6. Daily backups (optional, off by default)
 #
 # An odoo.conf and a systemd service are generated automatically, so Odoo
 # starts on boot and its settings live in one editable file.
@@ -51,6 +55,20 @@ START_PYTHON="python3"
 SERVICE_NAME=""
 OE_CONFIG_FILE=""
 OE_MASTER_PW=""
+SETUP_NGINX="no"
+LIST_DB=""
+FILTER_DB=""
+MASTER_PW_CHOICE=""
+WORKERS=""
+CONFIG_CHANGED="no"
+SETUP_BACKUPS="no"
+DOMAIN=""
+DB_NAME=""
+LE_EMAIL=""
+HTTPS_OK="no"
+BACKUP_DIR=""
+BACKUP_KEEP_DAYS="7"
+GEVENT_PORT="8072"
 
 # =============================================================================
 # Helper Functions
@@ -201,6 +219,115 @@ Note: uv only works here if Python $REQUIRED_PY is already on this machine."
     fi
 }
 
+# Asks for a value until it matches the pattern. Cancel aborts the install.
+# Optional arguments: the pre-filled value, and "passwordbox" to hide input.
+ask_value() {
+    local title=$1 prompt=$2 pattern=$3 value=${4:-} box=${5:-inputbox}
+    while true; do
+        value=$(whiptail --title "$title" "--$box" "$prompt" 12 70 "$value" \
+            3>&1 1>&2 2>&3) || return 1
+        if [[ "$value" =~ $pattern ]]; then
+            echo "$value"
+            return 0
+        fi
+        # >&2: the caller captures stdout, which would hide this box
+        whiptail --title "Invalid Value" --msgbox "That value is not valid." 8 60 >&2
+    done
+}
+
+# A yes/no question that defaults to No.
+ask_yes_no() {
+    whiptail --title "$1" --defaultno --yesno "$2" 15 70
+}
+
+# Reads one key from odoo.conf; prints nothing when there is no file or key.
+get_option() {
+    sudo sed -n "s/^$1[[:space:]]*=[[:space:]]*//p" "$OE_CONFIG_FILE" 2>/dev/null | head -n 1
+}
+
+select_options() {
+    SERVICE_NAME="odoo${version}"
+    # An existing config pre-fills the questions, so pressing Enter keeps it
+    OE_CONFIG_FILE="$OE_HOME/workspace/odoo${version}/odoo.conf"
+
+    if ask_yes_no "nginx and HTTPS" \
+"Set up nginx with a free Let's Encrypt certificate?
+
+A firewall that only allows SSH and web traffic is enabled with it.
+
+You need a domain whose DNS already points to this server."; then
+        SETUP_NGINX="yes"
+        DOMAIN=$(ask_value "Domain" "Domain for Odoo, for example erp.example.com" \
+            '^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}$') || exit 1
+        LE_EMAIL=$(ask_value "Email" \
+            "Email for Let's Encrypt certificate notices" \
+            '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') || exit 1
+    fi
+
+    select_config_values
+
+    if ask_yes_no "Daily Backups" \
+"Back up the database and filestore every day at 02:00?"; then
+        SETUP_BACKUPS="yes"
+        DB_NAME=$(ask_value "Backups" "Name of the database to back up" \
+            '^[A-Za-z0-9][A-Za-z0-9_.-]*$' "$FILTER_DB") || exit 1
+    fi
+}
+
+select_config_values() {
+    local current
+
+    current=$(get_option http_port)
+    while true; do
+        OE_PORT=$(ask_value "http_port" "Port Odoo listens on" \
+            '^[1-9][0-9]{3,4}$' "${current:-$OE_PORT}") || exit 1
+        [ "$OE_PORT" -le 65535 ] && [ "$OE_PORT" != "$GEVENT_PORT" ] && break
+        whiptail --title "http_port" --msgbox \
+            "Use a port up to 65535 other than $GEVENT_PORT." 8 60
+    done
+
+    MASTER_PW_CHOICE=$(ask_value "admin_passwd" \
+"Master password for creating and deleting databases.
+
+Leave empty to keep the current one, or to generate one on a new install.
+At least 8 characters: letters, digits and ! @ # ^ * _ + = . -" \
+        '^$|^[A-Za-z0-9!@#^*_+=.-]{8,}$' "" passwordbox) || exit 1
+
+    local default_no="--defaultno"
+    [ "$(get_option list_db)" = "False" ] && default_no=""
+    # $default_no is unquoted on purpose: empty must add no argument
+    if whiptail --title "list_db" $default_no --yesno \
+"Hide the database manager (list_db = False)?
+
+Recommended on a public server. Databases are then created and restored from
+the command line." 12 70; then
+        LIST_DB="False"
+    else
+        LIST_DB="True"
+    fi
+
+    current=$(get_option dbfilter)
+    FILTER_DB=""
+    # Recover the database name from a filter of the form ^name$
+    if [[ "$current" =~ ^\^(.+)\$$ ]]; then
+        FILTER_DB=${BASH_REMATCH[1]//\\/}
+    fi
+    FILTER_DB=$(ask_value "dbfilter" \
+"Serve only this database. Leave empty to keep the current filter:
+${current:-all databases}" \
+        '^$|^[A-Za-z0-9][A-Za-z0-9_.-]*$' "$FILTER_DB") || exit 1
+
+    # Workers need a reverse proxy to route live updates, so only ask with nginx
+    WORKERS=""
+    if behind_nginx; then
+        current=$(get_option workers)
+        WORKERS=$(ask_value "workers" \
+"Number of worker processes. 0 runs a single process.
+Suggested for this server: $(worker_count)" \
+            '^[0-9]{1,3}$' "${current:-0}") || exit 1
+    fi
+}
+
 # =============================================================================
 # User Setup
 # =============================================================================
@@ -249,6 +376,13 @@ create_uv_venv() {
 
     install_uv
     VENV_DIR="$OE_HOME_EXT/venv"
+
+    # uv refuses to overwrite a venv, which would stop a second run of this script
+    if run_as_oe "test -x $VENV_DIR/bin/python"; then
+        START_PYTHON="$VENV_DIR/bin/python"
+        echo "Virtual environment already present: $VENV_DIR"
+        return 0
+    fi
 
     echo -e "\n---- Creating virtual environment with uv ----"
     if [ -n "$py_version" ]; then
@@ -508,7 +642,7 @@ data_dir = ${OE_HOME}/.local/share/Odoo
 ; db_user = ${OE_USER}
 ; db_password = ${OE_PASSWORD}
 db_name = False
-db_filter = .*
+dbfilter = .*
 
 ; Web server
 http_port = ${OE_PORT}
@@ -575,6 +709,329 @@ EOF
     fi
 }
 
+# =============================================================================
+# Production Setup
+# =============================================================================
+
+# Sets one key in odoo.conf, replacing it or adding it under [options].
+set_option() {
+    local key=$1 value=$2
+    local escaped=${value//\\/\\\\}
+
+    if sudo grep -Eq "^${key}[[:space:]]*=" "$OE_CONFIG_FILE"; then
+        sudo -u "$OE_USER" sed -i -E "s|^${key}[[:space:]]*=.*|${key} = ${escaped}|" "$OE_CONFIG_FILE"
+    else
+        sudo -u "$OE_USER" sed -i "/^\[options\]/a ${key} = ${escaped}" "$OE_CONFIG_FILE"
+    fi
+}
+
+# Two workers per core plus one, limited by the memory available.
+worker_count() {
+    local cpus ram_mb by_cpu by_ram count
+    cpus=$(nproc)
+    ram_mb=$(awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo)
+    by_cpu=$((cpus * 2 + 1))
+    by_ram=$(((ram_mb - 1024) / 400))
+    count=$((by_cpu < by_ram ? by_cpu : by_ram))
+    echo $((count < 2 ? 2 : count))
+}
+
+nginx_site_path() {
+    echo "/etc/nginx/sites-available/$SERVICE_NAME"
+}
+
+# True when nginx is being set up now, or was by an earlier run.
+behind_nginx() {
+    [ "$SETUP_NGINX" = "yes" ] || sudo test -f "$(nginx_site_path)"
+}
+
+# Writes a setting only when it differs, so hand edits are left alone.
+change_option() {
+    local key=$1 value=$2
+    [ "$(get_option "$key")" != "$value" ] || return 0
+
+    # One copy of the config as it was, before the first change of this run
+    if [ "$CONFIG_CHANGED" = "no" ]; then
+        sudo cp -p "$OE_CONFIG_FILE" "$OE_CONFIG_FILE.bak-$(date +%Y%m%d-%H%M%S)"
+        CONFIG_CHANGED="yes"
+    fi
+    set_option "$key" "$value"
+}
+
+apply_config_values() {
+    change_option http_port "$OE_PORT"
+    change_option list_db "$LIST_DB"
+    if [ -n "$FILTER_DB" ]; then
+        change_option dbfilter "^${FILTER_DB//./\\.}\$"
+    fi
+    if [ -n "$MASTER_PW_CHOICE" ]; then
+        change_option admin_passwd "$MASTER_PW_CHOICE"
+        # Do not print a password the user chose, or one that was replaced
+        OE_MASTER_PW=""
+    fi
+    if [ -n "$WORKERS" ]; then
+        change_option workers "$WORKERS"
+    fi
+}
+
+configure_odoo() {
+    apply_config_values
+
+    if [ "$SETUP_NGINX" = "yes" ]; then
+        change_option http_interface "127.0.0.1"
+        change_option proxy_mode "True"
+        if [ "$version" -ge 16 ]; then
+            change_option gevent_port "$GEVENT_PORT"
+        else
+            change_option longpolling_port "$GEVENT_PORT"
+        fi
+    fi
+
+    [ "$CONFIG_CHANGED" = "yes" ] || return 0
+    sudo systemctl restart "$SERVICE_NAME" || \
+        echo "Warning: restart failed. Check: sudo journalctl -u $SERVICE_NAME -n 50"
+}
+
+# Live updates use their own port only when Odoo runs workers.
+live_port() {
+    if sudo grep -Eq '^workers[[:space:]]*=[[:space:]]*[1-9]' "$OE_CONFIG_FILE"; then
+        echo "$GEVENT_PORT"
+    else
+        echo "$OE_PORT"
+    fi
+}
+
+# Points an existing site at the right ports, including one certbot has edited.
+sync_nginx_ports() {
+    sudo test -f "$(nginx_site_path)" || return 0
+
+    sudo sed -i -E "/^upstream ${SERVICE_NAME}_web/,/}/ s/(server 127\.0\.0\.1:)[0-9]+;/\1${OE_PORT};/" \
+        "$(nginx_site_path)"
+    sudo sed -i -E "/^upstream ${SERVICE_NAME}_live/,/}/ s/(server 127\.0\.0\.1:)[0-9]+;/\1$(live_port);/" \
+        "$(nginx_site_path)"
+    sudo nginx -t && sudo systemctl reload nginx
+}
+
+write_nginx_site() {
+    local site
+    site=$(nginx_site_path)
+    local live_path="/websocket"
+    [ "$version" -ge 16 ] || live_path="/longpolling"
+
+    # Leave a site that already has a certificate for this domain alone
+    if sudo grep -q "server_name $DOMAIN;" "$site" 2>/dev/null &&
+        sudo grep -q "ssl_certificate" "$site"; then
+        echo "Keeping the existing HTTPS site $site"
+    else
+        sudo tee "$site" > /dev/null << EOF
+upstream ${SERVICE_NAME}_web {
+    server 127.0.0.1:${OE_PORT};
+}
+upstream ${SERVICE_NAME}_live {
+    server 127.0.0.1:$(live_port);
+}
+map \$http_upgrade \$${SERVICE_NAME}_connection {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${DOMAIN};
+
+    client_max_body_size 200m;
+    proxy_connect_timeout 1200s;
+    proxy_send_timeout 1200s;
+    proxy_read_timeout 1200s;
+
+    gzip on;
+    gzip_types text/css text/plain text/xml application/xml application/json application/javascript;
+
+    location ${live_path} {
+        proxy_pass http://${SERVICE_NAME}_live;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$${SERVICE_NAME}_connection;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Real-IP \$remote_addr;
+    }
+
+    location / {
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_redirect off;
+        proxy_pass http://${SERVICE_NAME}_web;
+    }
+}
+EOF
+    fi
+
+    sudo ln -sf "$site" "/etc/nginx/sites-enabled/$SERVICE_NAME"
+}
+
+setup_nginx_ssl() {
+    echo -e "\n---- Installing nginx and certbot ----"
+    sudo apt-get install -y nginx certbot python3-certbot-nginx
+
+    write_nginx_site
+    sudo nginx -t
+    sudo systemctl enable --now nginx
+    sudo systemctl reload nginx
+}
+
+request_certificate() {
+    echo -e "\n---- Requesting a certificate for $DOMAIN ----"
+
+    if sudo certbot --nginx -d "$DOMAIN" -m "$LE_EMAIL" --agree-tos \
+        --non-interactive --redirect --keep-until-expiring; then
+        HTTPS_OK="yes"
+    else
+        echo "Warning: no certificate was issued. See the message at the end."
+    fi
+}
+
+setup_firewall() {
+    echo -e "\n---- Configuring the firewall ----"
+    sudo apt-get install -y ufw
+
+    # SSH is allowed before the firewall is switched on, so that enabling it
+    # cannot lock you out - including when SSH listens on a custom port
+    local ssh_ports port
+    ssh_ports=$(sudo sshd -T 2>/dev/null | awk '$1 == "port" {print $2}')
+    for port in ${ssh_ports:-22}; do
+        sudo ufw allow "$port/tcp"
+    done
+
+    sudo ufw allow 80/tcp
+    sudo ufw allow 443/tcp
+    sudo ufw --force enable
+}
+
+setup_backups() {
+    echo -e "\n---- Setting up daily backups ----"
+
+    BACKUP_DIR="$OE_HOME/backups/$SERVICE_NAME"
+    local script="/usr/local/bin/${SERVICE_NAME}-backup"
+    local oe_group
+    oe_group=$(id -gn "$OE_USER")
+
+    sudo install -d -o "$OE_USER" -g "$oe_group" -m 700 "$BACKUP_DIR"
+
+    sudo tee "$script" > /dev/null << EOF
+#!/bin/bash
+# Dumps the database and archives the filestore. Written by odoo_install.sh.
+set -euo pipefail
+umask 077
+
+DB="${DB_NAME}"
+CONF="${OE_CONFIG_FILE}"
+DEST="${BACKUP_DIR}"
+KEEP_DAYS=${BACKUP_KEEP_DAYS}
+EOF
+    sudo tee -a "$script" > /dev/null << 'EOF'
+
+DATA_DIR=$(sed -n 's/^data_dir[[:space:]]*=[[:space:]]*//p' "$CONF")
+DATA_DIR=${DATA_DIR:-$HOME/.local/share/Odoo}
+
+databases=$(psql -d postgres -Atc "SELECT datname FROM pg_database")
+if ! grep -Fxq -- "$DB" <<< "$databases"; then
+    echo "Database $DB does not exist yet, nothing to back up."
+    exit 0
+fi
+
+stamp=$(date +%Y%m%d-%H%M%S)
+pg_dump -Fc -d "$DB" -f "$DEST/$stamp.dump.part"
+
+if [ -d "$DATA_DIR/filestore/$DB" ]; then
+    # tar exits with 1 when a file changes while being read; that is fine here
+    status=0
+    tar -czf "$DEST/$stamp.filestore.tar.gz.part" -C "$DATA_DIR/filestore" "$DB" || status=$?
+    [ "$status" -le 1 ] || exit "$status"
+    mv "$DEST/$stamp.filestore.tar.gz.part" "$DEST/$stamp.filestore.tar.gz"
+fi
+mv "$DEST/$stamp.dump.part" "$DEST/$stamp.dump"
+
+# Old copies are only removed once the new backup has succeeded
+find "$DEST" -maxdepth 1 -type f \( -name '*.dump' -o -name '*.filestore.tar.gz' \
+    -o -name '*.part' \) -mtime +"$KEEP_DAYS" -delete
+echo "Backup $stamp written to $DEST"
+EOF
+    sudo chmod 755 "$script"
+
+    sudo tee "/etc/systemd/system/${SERVICE_NAME}-backup.service" > /dev/null << EOF
+[Unit]
+Description=Backup of ${SERVICE_NAME}
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=${OE_USER}
+Group=${oe_group}
+ExecStart=${script}
+EOF
+
+    sudo tee "/etc/systemd/system/${SERVICE_NAME}-backup.timer" > /dev/null << EOF
+[Unit]
+Description=Daily backup of ${SERVICE_NAME}
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now "${SERVICE_NAME}-backup.timer"
+}
+
+setup_production() {
+    configure_odoo
+
+    if [ "$SETUP_NGINX" = "yes" ]; then
+        setup_nginx_ssl
+        # The firewall has to allow port 80 before Let's Encrypt checks the domain
+        setup_firewall
+        request_certificate
+    fi
+
+    # Also covers a site from an earlier run whose port or workers just changed
+    sync_nginx_ports
+
+    if [ "$SETUP_BACKUPS" = "yes" ]; then
+        setup_backups
+    fi
+}
+
+show_production_summary() {
+    if [ "$SETUP_NGINX" = "yes" ]; then
+        echo "nginx site:      $(nginx_site_path)"
+    fi
+    if [ "$LIST_DB" = "False" ]; then
+        echo "Database manager is off: create or restore databases from the command line."
+    fi
+    if [ "$SETUP_BACKUPS" = "yes" ]; then
+        echo "Backups:         $BACKUP_DIR (daily at 02:00, kept $BACKUP_KEEP_DAYS days)"
+        echo "  Back up now:   sudo systemctl start ${SERVICE_NAME}-backup"
+        echo "  Copy them to another machine; this server is not a safe place."
+    fi
+    if [ "$SETUP_NGINX" = "yes" ] && [ "$HTTPS_OK" != "yes" ]; then
+        echo ""
+        echo "WARNING: HTTPS IS NOT ACTIVE. Do not log in over plain HTTP."
+        echo "  Point the DNS of $DOMAIN to this server, then run:"
+        echo "  sudo certbot --nginx -d $DOMAIN --redirect"
+    fi
+    echo ""
+}
+
 show_completion() {
     clear
     echo ""
@@ -623,7 +1080,12 @@ show_completion() {
         echo "  Activate venv: source $VENV_DIR/bin/activate"
     fi
     echo ""
-    echo "Access Odoo at: http://localhost:$OE_PORT"
+    show_production_summary
+    if ! behind_nginx; then
+        echo "Access Odoo at: http://localhost:$OE_PORT"
+    elif [ "$HTTPS_OK" = "yes" ]; then
+        echo "Access Odoo at: https://$DOMAIN"
+    fi
     echo ""
 }
 
@@ -637,9 +1099,11 @@ main() {
     select_version
     resolve_required_python
     select_python_manager
+    select_options
     create_odoo_user
     setup_directories
     install_odoo
+    setup_production
     show_completion
 }
 
