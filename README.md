@@ -6,8 +6,8 @@ Automated installation scripts for Odoo ERP and ZSH shell setup on Ubuntu/Debian
 
 ### 1. `odoo_install.sh` - Odoo ERP Installer
 
-Minimal Odoo installer. Asks for the version, then installs everything, with an
-optional production setup.
+Minimal Odoo installer. Asks for the version, then installs everything, with three
+optional production steps.
 
 #### Features
 
@@ -15,7 +15,7 @@ optional production setup.
 - **Dedicated User** - Install under the current user or create a new one for Odoo
 - **uv Virtualenv** - Dependencies are isolated in a venv, never installed system-wide
 - **systemd Service** - Odoo runs as a service and starts on boot
-- **Production Option** - nginx with HTTPS, firewall, hardened settings and daily backups
+- **Optional Steps** - nginx with HTTPS, hardened settings and daily backups, each chosen separately
 - **Native Installation** - Installs Odoo directly on the system
 - Supports Odoo versions 12-19
 
@@ -39,51 +39,56 @@ chmod +x odoo_install.sh
 | Installation User | current user / new user | Always |
 | Odoo Version | 12, 13, 14, 15, 16, 17, 18, 19 | Always |
 | Python Manager | pyenv / uv | Only for Odoo 12-16 |
-| Production Setup | yes / no (default) | Always |
-| Domain, Database, Email | free text | Only for a production setup |
+| nginx and HTTPS | yes / no (default) | Always |
+| Domain, Email | free text | Only with nginx |
+| Hardened Settings | yes / no (default) | Always |
+| Daily Backups | yes / no (default) | Always |
+| Database name | free text | Only with hardening or backups |
 
 Defaults are set at the top of the script (`OE_PORT`, `GEVENT_PORT`,
 `BACKUP_KEEP_DAYS`, `PY_FOR_12_14`, `PY_FOR_15`, `PY_FOR_16`) — edit them there if you need
 different values.
 
-#### Production Setup
+#### Production Steps
 
-Answer **no** for a development machine: nothing below is applied. Answer
-**yes** on a public server, and choose a **new** installation user so that Odoo
-does not run under an account with sudo rights.
+Each is asked separately and defaults to **No**, so pick any combination. For a
+development machine answer No to all three. On a public server, choose a **new**
+installation user so that Odoo does not run under an account with sudo rights.
 
-Before you start:
-
-- point the DNS of your domain to the server
-- open ports 80 and 443 in your hosting provider's firewall
-
-What it does:
+**nginx and HTTPS** - needs a domain whose DNS points to the server, and ports
+80 and 443 open in your hosting provider's firewall.
 
 ```
 Browser --https--> nginx :443 --> Odoo 127.0.0.1:8069
-                        \-- /websocket --> Odoo 127.0.0.1:8072
+                        \-- /websocket --> Odoo 127.0.0.1:8072 (with workers)
 ```
 
-| Area | Setting |
-|------|---------|
-| nginx | Reverse proxy, HTTP redirected to HTTPS (`/longpolling` instead of `/websocket` before Odoo 16) |
-| SSL | Free Let's Encrypt certificate, renewed automatically by certbot |
-| Firewall | ufw allows only SSH, 80 and 443 |
-| `odoo.conf` | `http_interface = 127.0.0.1`, `proxy_mode = True`, `list_db = False`, `dbfilter = ^yourdb$` |
-| Performance | `workers` = 2 x CPU + 1, limited by RAM (at least 2), with memory limits |
-| Backups | Database dump and filestore, daily at 02:00, kept 7 days |
-
-The previous `odoo.conf` is saved next to it as `odoo.conf.bak-<date>` before
-these settings are written. The firewall blocks every other incoming port, so
-allow any other service on the server yourself (`sudo ufw allow <port>/tcp`).
+- nginx reverse proxy, HTTP redirected to HTTPS (`/longpolling` instead of `/websocket` before Odoo 16)
+- free Let's Encrypt certificate, renewed automatically by certbot
+- ufw allows only SSH, 80 and 443 (allow other services yourself: `sudo ufw allow <port>/tcp`)
+- `http_interface = 127.0.0.1` and `proxy_mode = True`
 
 If no certificate can be issued (usually DNS), the install finishes with a
 warning. Fix the DNS and run `sudo certbot --nginx -d your.domain --redirect`.
 
+**Hardened settings**
+
+- `list_db = False` and `dbfilter = ^yourdb$`
+- only behind nginx: `workers` = 2 x CPU + 1, limited by RAM (at least 2), with
+  memory limits. Without a proxy, workers would break notifications and POS syncing.
+
+**Daily backups** - database dump and filestore at 02:00, kept 7 days.
+
+Without nginx there is no HTTPS: Odoo stays on port 8069 over plain HTTP, so
+limit that port to trusted addresses or use a VPN.
+
+Before `odoo.conf` is changed, a copy is saved as `odoo.conf.bak-<date>`.
+Answering No in a later run does not undo what an earlier run set up.
+
 ##### Create or restore the database
 
-The web database manager is off, so use the command line, as the Odoo user.
-The name must be the one you entered during the install.
+With hardened settings the web database manager is off, so use the command line,
+as the Odoo user. The name must be the one you entered during the install.
 
 ```bash
 cd ~/workspace/odoo{version}/odoo
@@ -196,7 +201,7 @@ create, duplicate or drop databases. Save it.
 Re-running the installer keeps an existing `odoo.conf` untouched, so your edits
 and master password survive.
 
-Before going public, use the [production setup](#production-setup).
+Before going public, see [production steps](#production-steps).
 
 #### Service
 

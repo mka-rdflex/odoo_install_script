@@ -12,8 +12,8 @@ set -e
 #   2. Odoo version
 #   3. Python manager (pyenv or uv) - only when the version needs an older
 #      Python than the system one (Odoo 12-16)
-#   4. Production setup (optional) - domain, database name and an email. Adds
-#      nginx with HTTPS, a firewall, hardened settings and daily backups.
+#   4. Three optional steps, each asked separately and off by default:
+#      nginx with HTTPS and a firewall, hardened settings, daily backups.
 #
 # An odoo.conf and a systemd service are generated automatically, so Odoo
 # starts on boot and its settings live in one editable file.
@@ -53,7 +53,9 @@ START_PYTHON="python3"
 SERVICE_NAME=""
 OE_CONFIG_FILE=""
 OE_MASTER_PW=""
-PRODUCTION="no"
+SETUP_NGINX="no"
+HARDEN="no"
+SETUP_BACKUPS="no"
 DOMAIN=""
 DB_NAME=""
 LE_EMAIL=""
@@ -226,24 +228,43 @@ ask_value() {
     done
 }
 
-select_production() {
-    whiptail --title "Production Setup" --defaultno --yesno \
-"Set this server up for production?
+# A yes/no question that defaults to No.
+ask_yes_no() {
+    whiptail --title "$1" --defaultno --yesno "$2" 15 70
+}
 
-This adds nginx with a free Let's Encrypt certificate, a firewall that only
-allows SSH and web traffic, hardened Odoo settings and daily backups.
+select_options() {
+    if ask_yes_no "nginx and HTTPS" \
+"Set up nginx with a free Let's Encrypt certificate?
 
-You need a domain whose DNS already points to this server." 15 70 || return 0
+A firewall that only allows SSH and web traffic is enabled with it.
 
-    PRODUCTION="yes"
-    DOMAIN=$(ask_value "Domain" "Domain for Odoo, for example erp.example.com" \
-        '^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}$') || exit 1
-    DB_NAME=$(ask_value "Database" \
-        "Database name. Only this database will be reachable through the web." \
-        '^[A-Za-z0-9][A-Za-z0-9_.-]*$') || exit 1
-    LE_EMAIL=$(ask_value "Email" \
-        "Email for Let's Encrypt certificate notices" \
-        '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') || exit 1
+You need a domain whose DNS already points to this server."; then
+        SETUP_NGINX="yes"
+        DOMAIN=$(ask_value "Domain" "Domain for Odoo, for example erp.example.com" \
+            '^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}$') || exit 1
+        LE_EMAIL=$(ask_value "Email" \
+            "Email for Let's Encrypt certificate notices" \
+            '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') || exit 1
+    fi
+
+    if ask_yes_no "Hardened Settings" \
+"Harden the Odoo settings?
+
+Turns the database manager off and serves only one database. Behind nginx it
+also sets workers and memory limits."; then
+        HARDEN="yes"
+    fi
+
+    if ask_yes_no "Daily Backups" \
+"Back up the database and filestore every day at 02:00?"; then
+        SETUP_BACKUPS="yes"
+    fi
+
+    if [ "$HARDEN" = "yes" ] || [ "$SETUP_BACKUPS" = "yes" ]; then
+        DB_NAME=$(ask_value "Database" "Name of your Odoo database" \
+            '^[A-Za-z0-9][A-Za-z0-9_.-]*$') || exit 1
+    fi
 }
 
 # =============================================================================
@@ -654,8 +675,51 @@ worker_count() {
     echo $((count < 2 ? 2 : count))
 }
 
+nginx_site_path() {
+    echo "/etc/nginx/sites-available/$SERVICE_NAME"
+}
+
+# True when nginx is being set up now, or was by an earlier run.
+behind_nginx() {
+    [ "$SETUP_NGINX" = "yes" ] || sudo test -f "$(nginx_site_path)"
+}
+
+# The option for the live-update port was renamed in Odoo 16
+set_live_port() {
+    if [ "$version" -ge 16 ]; then
+        set_option gevent_port "$GEVENT_PORT"
+    else
+        set_option longpolling_port "$GEVENT_PORT"
+    fi
+}
+
 harden_odoo_config() {
-    echo -e "\n---- Applying production settings to $OE_CONFIG_FILE ----"
+    echo -e "\n---- Hardening $OE_CONFIG_FILE ----"
+
+    set_option list_db "False"
+    set_option dbfilter "^${DB_NAME//./\\.}\$"
+
+    # Workers move live updates to a second port, which only a reverse proxy
+    # can route. Without nginx they would break notifications and POS syncing.
+    if behind_nginx; then
+        set_option workers "$(worker_count)"
+        set_option max_cron_threads "2"
+        set_option limit_memory_soft "2147483648"
+        set_option limit_memory_hard "2684354560"
+        set_live_port
+    fi
+}
+
+proxy_odoo_config() {
+    echo -e "\n---- Putting Odoo behind nginx in $OE_CONFIG_FILE ----"
+
+    set_option http_interface "127.0.0.1"
+    set_option proxy_mode "True"
+    set_live_port
+}
+
+configure_odoo() {
+    [ "$SETUP_NGINX" = "yes" ] || [ "$HARDEN" = "yes" ] || return 0
 
     # Keep a copy: this also runs against a configuration you may have edited
     sudo cp -p "$OE_CONFIG_FILE" "$OE_CONFIG_FILE.bak-$(date +%Y%m%d-%H%M%S)"
@@ -663,28 +727,38 @@ harden_odoo_config() {
     # Odoo ignores "db_filter"; earlier versions of this script wrote it
     sudo -u "$OE_USER" sed -i '/^db_filter[[:space:]]*=/d' "$OE_CONFIG_FILE"
 
-    set_option http_interface "127.0.0.1"
-    set_option proxy_mode "True"
-    set_option list_db "False"
-    set_option dbfilter "^${DB_NAME//./\\.}\$"
-    set_option workers "$(worker_count)"
-    set_option max_cron_threads "2"
-    set_option limit_memory_soft "2147483648"
-    set_option limit_memory_hard "2684354560"
-
-    # The option for the live-update port was renamed in Odoo 16
-    if [ "$version" -ge 16 ]; then
-        set_option gevent_port "$GEVENT_PORT"
-    else
-        set_option longpolling_port "$GEVENT_PORT"
+    if [ "$SETUP_NGINX" = "yes" ]; then
+        proxy_odoo_config
+    fi
+    if [ "$HARDEN" = "yes" ]; then
+        harden_odoo_config
     fi
 
     sudo systemctl restart "$SERVICE_NAME" || \
         echo "Warning: restart failed. Check: sudo journalctl -u $SERVICE_NAME -n 50"
 }
 
+# Live updates use their own port only when Odoo runs workers.
+live_port() {
+    if sudo grep -Eq '^workers[[:space:]]*=[[:space:]]*[1-9]' "$OE_CONFIG_FILE"; then
+        echo "$GEVENT_PORT"
+    else
+        echo "$OE_PORT"
+    fi
+}
+
+# Points an existing site at the right port, including one certbot has edited.
+sync_nginx_live_port() {
+    sudo test -f "$(nginx_site_path)" || return 0
+
+    sudo sed -i -E "/^upstream ${SERVICE_NAME}_live/,/}/ s/(server 127\.0\.0\.1:)[0-9]+;/\1$(live_port);/" \
+        "$(nginx_site_path)"
+    sudo nginx -t && sudo systemctl reload nginx
+}
+
 write_nginx_site() {
-    local site="/etc/nginx/sites-available/$SERVICE_NAME"
+    local site
+    site=$(nginx_site_path)
     local live_path="/websocket"
     [ "$version" -ge 16 ] || live_path="/longpolling"
 
@@ -698,7 +772,7 @@ upstream ${SERVICE_NAME}_web {
     server 127.0.0.1:${OE_PORT};
 }
 upstream ${SERVICE_NAME}_live {
-    server 127.0.0.1:${GEVENT_PORT};
+    server 127.0.0.1:$(live_port);
 }
 map \$http_upgrade \$${SERVICE_NAME}_connection {
     default upgrade;
@@ -864,32 +938,43 @@ EOF
 }
 
 setup_production() {
-    [ "$PRODUCTION" = "yes" ] || return 0
+    configure_odoo
 
-    harden_odoo_config
-    setup_nginx_ssl
-    # The firewall has to allow port 80 before Let's Encrypt can check the domain
-    setup_firewall
-    request_certificate
-    setup_backups
+    if [ "$SETUP_NGINX" = "yes" ]; then
+        setup_nginx_ssl
+        # The firewall has to allow port 80 before Let's Encrypt checks the domain
+        setup_firewall
+        request_certificate
+    fi
+
+    # Also covers a site from an earlier run whose worker setting just changed
+    sync_nginx_live_port
+
+    if [ "$SETUP_BACKUPS" = "yes" ]; then
+        setup_backups
+    fi
 }
 
 show_production_summary() {
-    [ "$PRODUCTION" = "yes" ] || return 0
-
-    echo "Production:"
-    echo "  - Database:    $DB_NAME (create or restore it from the command line)"
-    echo "  - nginx site:  /etc/nginx/sites-available/$SERVICE_NAME"
-    echo "  - Backups:     $BACKUP_DIR (daily at 02:00, kept $BACKUP_KEEP_DAYS days)"
-    echo "  - Back up now: sudo systemctl start ${SERVICE_NAME}-backup"
-    echo "  Copy the backups to another machine; this server is not a safe place."
-    echo ""
-    if [ "$HTTPS_OK" != "yes" ]; then
+    if [ "$SETUP_NGINX" = "yes" ]; then
+        echo "nginx site:      $(nginx_site_path)"
+    fi
+    if [ "$HARDEN" = "yes" ]; then
+        echo "Database:        $DB_NAME (database manager off: create or restore"
+        echo "                 it from the command line)"
+    fi
+    if [ "$SETUP_BACKUPS" = "yes" ]; then
+        echo "Backups:         $BACKUP_DIR (daily at 02:00, kept $BACKUP_KEEP_DAYS days)"
+        echo "  Back up now:   sudo systemctl start ${SERVICE_NAME}-backup"
+        echo "  Copy them to another machine; this server is not a safe place."
+    fi
+    if [ "$SETUP_NGINX" = "yes" ] && [ "$HTTPS_OK" != "yes" ]; then
+        echo ""
         echo "WARNING: HTTPS IS NOT ACTIVE. Do not log in over plain HTTP."
         echo "  Point the DNS of $DOMAIN to this server, then run:"
         echo "  sudo certbot --nginx -d $DOMAIN --redirect"
-        echo ""
     fi
+    echo ""
 }
 
 show_completion() {
@@ -941,7 +1026,7 @@ show_completion() {
     fi
     echo ""
     show_production_summary
-    if [ "$PRODUCTION" != "yes" ]; then
+    if ! behind_nginx; then
         echo "Access Odoo at: http://localhost:$OE_PORT"
     elif [ "$HTTPS_OK" = "yes" ]; then
         echo "Access Odoo at: https://$DOMAIN"
@@ -959,7 +1044,7 @@ main() {
     select_version
     resolve_required_python
     select_python_manager
-    select_production
+    select_options
     create_odoo_user
     setup_directories
     install_odoo
