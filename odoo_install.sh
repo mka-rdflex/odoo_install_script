@@ -12,8 +12,10 @@ set -e
 #   2. Odoo version
 #   3. Python manager (pyenv or uv) - only when the version needs an older
 #      Python than the system one (Odoo 12-16)
-#   4. Three optional steps, each asked separately and off by default:
-#      nginx with HTTPS and a firewall, hardened settings, daily backups.
+#   4. nginx with HTTPS and a firewall (optional, off by default)
+#   5. The odoo.conf settings that differ between servers: port, master
+#      password, database manager, database filter, workers (behind nginx)
+#   6. Daily backups (optional, off by default)
 #
 # An odoo.conf and a systemd service are generated automatically, so Odoo
 # starts on boot and its settings live in one editable file.
@@ -54,7 +56,11 @@ SERVICE_NAME=""
 OE_CONFIG_FILE=""
 OE_MASTER_PW=""
 SETUP_NGINX="no"
-HARDEN="no"
+LIST_DB=""
+FILTER_DB=""
+MASTER_PW_CHOICE=""
+WORKERS=""
+CONFIG_CHANGED="no"
 SETUP_BACKUPS="no"
 DOMAIN=""
 DB_NAME=""
@@ -214,17 +220,18 @@ Note: uv only works here if Python $REQUIRED_PY is already on this machine."
 }
 
 # Asks for a value until it matches the pattern. Cancel aborts the install.
+# Optional arguments: the pre-filled value, and "passwordbox" to hide input.
 ask_value() {
-    local title=$1 prompt=$2 pattern=$3 value=""
+    local title=$1 prompt=$2 pattern=$3 value=${4:-} box=${5:-inputbox}
     while true; do
-        value=$(whiptail --title "$title" --inputbox "$prompt" 11 70 "$value" \
+        value=$(whiptail --title "$title" "--$box" "$prompt" 12 70 "$value" \
             3>&1 1>&2 2>&3) || return 1
         if [[ "$value" =~ $pattern ]]; then
             echo "$value"
             return 0
         fi
         # >&2: the caller captures stdout, which would hide this box
-        whiptail --title "Invalid Value" --msgbox "'$value' is not valid." 8 60 >&2
+        whiptail --title "Invalid Value" --msgbox "That value is not valid." 8 60 >&2
     done
 }
 
@@ -233,7 +240,16 @@ ask_yes_no() {
     whiptail --title "$1" --defaultno --yesno "$2" 15 70
 }
 
+# Reads one key from odoo.conf; prints nothing when there is no file or key.
+get_option() {
+    sudo sed -n "s/^$1[[:space:]]*=[[:space:]]*//p" "$OE_CONFIG_FILE" 2>/dev/null | head -n 1
+}
+
 select_options() {
+    SERVICE_NAME="odoo${version}"
+    # An existing config pre-fills the questions, so pressing Enter keeps it
+    OE_CONFIG_FILE="$OE_HOME/workspace/odoo${version}/odoo.conf"
+
     if ask_yes_no "nginx and HTTPS" \
 "Set up nginx with a free Let's Encrypt certificate?
 
@@ -248,22 +264,67 @@ You need a domain whose DNS already points to this server."; then
             '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') || exit 1
     fi
 
-    if ask_yes_no "Hardened Settings" \
-"Harden the Odoo settings?
-
-Turns the database manager off and serves only one database. Behind nginx it
-also sets workers and memory limits."; then
-        HARDEN="yes"
-    fi
+    select_config_values
 
     if ask_yes_no "Daily Backups" \
 "Back up the database and filestore every day at 02:00?"; then
         SETUP_BACKUPS="yes"
+        DB_NAME=$(ask_value "Backups" "Name of the database to back up" \
+            '^[A-Za-z0-9][A-Za-z0-9_.-]*$' "$FILTER_DB") || exit 1
+    fi
+}
+
+select_config_values() {
+    local current
+
+    current=$(get_option http_port)
+    while true; do
+        OE_PORT=$(ask_value "http_port" "Port Odoo listens on" \
+            '^[1-9][0-9]{3,4}$' "${current:-$OE_PORT}") || exit 1
+        [ "$OE_PORT" -le 65535 ] && [ "$OE_PORT" != "$GEVENT_PORT" ] && break
+        whiptail --title "http_port" --msgbox \
+            "Use a port up to 65535 other than $GEVENT_PORT." 8 60
+    done
+
+    MASTER_PW_CHOICE=$(ask_value "admin_passwd" \
+"Master password for creating and deleting databases.
+
+Leave empty to keep the current one, or to generate one on a new install.
+At least 8 characters: letters, digits and ! @ # ^ * _ + = . -" \
+        '^$|^[A-Za-z0-9!@#^*_+=.-]{8,}$' "" passwordbox) || exit 1
+
+    local default_no="--defaultno"
+    [ "$(get_option list_db)" = "False" ] && default_no=""
+    # $default_no is unquoted on purpose: empty must add no argument
+    if whiptail --title "list_db" $default_no --yesno \
+"Hide the database manager (list_db = False)?
+
+Recommended on a public server. Databases are then created and restored from
+the command line." 12 70; then
+        LIST_DB="False"
+    else
+        LIST_DB="True"
     fi
 
-    if [ "$HARDEN" = "yes" ] || [ "$SETUP_BACKUPS" = "yes" ]; then
-        DB_NAME=$(ask_value "Database" "Name of your Odoo database" \
-            '^[A-Za-z0-9][A-Za-z0-9_.-]*$') || exit 1
+    current=$(get_option dbfilter)
+    FILTER_DB=""
+    # Recover the database name from a filter of the form ^name$
+    if [[ "$current" =~ ^\^(.+)\$$ ]]; then
+        FILTER_DB=${BASH_REMATCH[1]//\\/}
+    fi
+    FILTER_DB=$(ask_value "dbfilter" \
+"Serve only this database. Leave empty to keep the current filter:
+${current:-all databases}" \
+        '^$|^[A-Za-z0-9][A-Za-z0-9_.-]*$' "$FILTER_DB") || exit 1
+
+    # Workers need a reverse proxy to route live updates, so only ask with nginx
+    WORKERS=""
+    if behind_nginx; then
+        current=$(get_option workers)
+        WORKERS=$(ask_value "workers" \
+"Number of worker processes. 0 runs a single process.
+Suggested for this server: $(worker_count)" \
+            '^[0-9]{1,3}$' "${current:-0}") || exit 1
     fi
 }
 
@@ -684,56 +745,49 @@ behind_nginx() {
     [ "$SETUP_NGINX" = "yes" ] || sudo test -f "$(nginx_site_path)"
 }
 
-# The option for the live-update port was renamed in Odoo 16
-set_live_port() {
-    if [ "$version" -ge 16 ]; then
-        set_option gevent_port "$GEVENT_PORT"
-    else
-        set_option longpolling_port "$GEVENT_PORT"
+# Writes a setting only when it differs, so hand edits are left alone.
+change_option() {
+    local key=$1 value=$2
+    [ "$(get_option "$key")" != "$value" ] || return 0
+
+    # One copy of the config as it was, before the first change of this run
+    if [ "$CONFIG_CHANGED" = "no" ]; then
+        sudo cp -p "$OE_CONFIG_FILE" "$OE_CONFIG_FILE.bak-$(date +%Y%m%d-%H%M%S)"
+        CONFIG_CHANGED="yes"
     fi
+    set_option "$key" "$value"
 }
 
-harden_odoo_config() {
-    echo -e "\n---- Hardening $OE_CONFIG_FILE ----"
-
-    set_option list_db "False"
-    set_option dbfilter "^${DB_NAME//./\\.}\$"
-
-    # Workers move live updates to a second port, which only a reverse proxy
-    # can route. Without nginx they would break notifications and POS syncing.
-    if behind_nginx; then
-        set_option workers "$(worker_count)"
-        set_option max_cron_threads "2"
-        set_option limit_memory_soft "2147483648"
-        set_option limit_memory_hard "2684354560"
-        set_live_port
+apply_config_values() {
+    change_option http_port "$OE_PORT"
+    change_option list_db "$LIST_DB"
+    if [ -n "$FILTER_DB" ]; then
+        change_option dbfilter "^${FILTER_DB//./\\.}\$"
     fi
-}
-
-proxy_odoo_config() {
-    echo -e "\n---- Putting Odoo behind nginx in $OE_CONFIG_FILE ----"
-
-    set_option http_interface "127.0.0.1"
-    set_option proxy_mode "True"
-    set_live_port
+    if [ -n "$MASTER_PW_CHOICE" ]; then
+        change_option admin_passwd "$MASTER_PW_CHOICE"
+        # Do not print a password the user chose, or one that was replaced
+        OE_MASTER_PW=""
+    fi
+    if [ -n "$WORKERS" ]; then
+        change_option workers "$WORKERS"
+    fi
 }
 
 configure_odoo() {
-    [ "$SETUP_NGINX" = "yes" ] || [ "$HARDEN" = "yes" ] || return 0
-
-    # Keep a copy: this also runs against a configuration you may have edited
-    sudo cp -p "$OE_CONFIG_FILE" "$OE_CONFIG_FILE.bak-$(date +%Y%m%d-%H%M%S)"
-
-    # Odoo ignores "db_filter"; earlier versions of this script wrote it
-    sudo -u "$OE_USER" sed -i '/^db_filter[[:space:]]*=/d' "$OE_CONFIG_FILE"
+    apply_config_values
 
     if [ "$SETUP_NGINX" = "yes" ]; then
-        proxy_odoo_config
-    fi
-    if [ "$HARDEN" = "yes" ]; then
-        harden_odoo_config
+        change_option http_interface "127.0.0.1"
+        change_option proxy_mode "True"
+        if [ "$version" -ge 16 ]; then
+            change_option gevent_port "$GEVENT_PORT"
+        else
+            change_option longpolling_port "$GEVENT_PORT"
+        fi
     fi
 
+    [ "$CONFIG_CHANGED" = "yes" ] || return 0
     sudo systemctl restart "$SERVICE_NAME" || \
         echo "Warning: restart failed. Check: sudo journalctl -u $SERVICE_NAME -n 50"
 }
@@ -747,10 +801,12 @@ live_port() {
     fi
 }
 
-# Points an existing site at the right port, including one certbot has edited.
-sync_nginx_live_port() {
+# Points an existing site at the right ports, including one certbot has edited.
+sync_nginx_ports() {
     sudo test -f "$(nginx_site_path)" || return 0
 
+    sudo sed -i -E "/^upstream ${SERVICE_NAME}_web/,/}/ s/(server 127\.0\.0\.1:)[0-9]+;/\1${OE_PORT};/" \
+        "$(nginx_site_path)"
     sudo sed -i -E "/^upstream ${SERVICE_NAME}_live/,/}/ s/(server 127\.0\.0\.1:)[0-9]+;/\1$(live_port);/" \
         "$(nginx_site_path)"
     sudo nginx -t && sudo systemctl reload nginx
@@ -947,8 +1003,8 @@ setup_production() {
         request_certificate
     fi
 
-    # Also covers a site from an earlier run whose worker setting just changed
-    sync_nginx_live_port
+    # Also covers a site from an earlier run whose port or workers just changed
+    sync_nginx_ports
 
     if [ "$SETUP_BACKUPS" = "yes" ]; then
         setup_backups
@@ -959,9 +1015,8 @@ show_production_summary() {
     if [ "$SETUP_NGINX" = "yes" ]; then
         echo "nginx site:      $(nginx_site_path)"
     fi
-    if [ "$HARDEN" = "yes" ]; then
-        echo "Database:        $DB_NAME (database manager off: create or restore"
-        echo "                 it from the command line)"
+    if [ "$LIST_DB" = "False" ]; then
+        echo "Database manager is off: create or restore databases from the command line."
     fi
     if [ "$SETUP_BACKUPS" = "yes" ]; then
         echo "Backups:         $BACKUP_DIR (daily at 02:00, kept $BACKUP_KEEP_DAYS days)"
