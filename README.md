@@ -6,7 +6,8 @@ Automated installation scripts for Odoo ERP and ZSH shell setup on Ubuntu/Debian
 
 ### 1. `odoo_install.sh` - Odoo ERP Installer
 
-Minimal Odoo installer. Asks for the version, then installs everything.
+Minimal Odoo installer. Asks for the version, then installs everything, with
+optional production steps.
 
 #### Features
 
@@ -14,6 +15,8 @@ Minimal Odoo installer. Asks for the version, then installs everything.
 - **Dedicated User** - Install under the current user or create a new one for Odoo
 - **uv Virtualenv** - Dependencies are isolated in a venv, never installed system-wide
 - **systemd Service** - Odoo runs as a service and starts on boot
+- **Optional Steps** - nginx with HTTPS and daily backups, each chosen separately
+- **Key Settings** - asks only for the `odoo.conf` values that differ between servers
 - **Native Installation** - Installs Odoo directly on the system
 - Supports Odoo versions 12-19
 
@@ -37,10 +40,91 @@ chmod +x odoo_install.sh
 | Installation User | current user / new user | Always |
 | Odoo Version | 12, 13, 14, 15, 16, 17, 18, 19 | Always |
 | Python Manager | pyenv / uv | Only for Odoo 12-16 |
+| nginx and HTTPS | yes / no (default) | Always |
+| Domain, Email | free text | Only with nginx |
+| http_port | number, default 8069 | Always |
+| admin_passwd | text, empty keeps or generates | Always |
+| list_db | hide the database manager? default no | Always |
+| dbfilter | database name, empty keeps current | Always |
+| workers | number, default 0 | Only behind nginx |
+| Daily Backups | yes / no (default) | Always |
+| Database name | free text | Only with backups |
 
-Defaults are set at the top of the script (`OE_PASSWORD`, `OE_PORT`,
-`PY_FOR_12_14`, `PY_FOR_15`, `PY_FOR_16`) — edit them there if you need
-different values.
+#### Production Steps
+
+nginx and backups are asked separately and default to **No**. For a development
+machine answer No to both and press Enter through the settings. On a public server, choose a **new**
+installation user so that Odoo does not run under an account with sudo rights.
+
+**nginx and HTTPS** - needs a domain whose DNS points to the server, and ports
+80 and 443 open in your hosting provider's firewall.
+
+```
+Browser --https--> nginx :443 --> Odoo 127.0.0.1:8069
+                        \-- /websocket --> Odoo 127.0.0.1:8072 (with workers)
+```
+
+- nginx reverse proxy, HTTP redirected to HTTPS (`/longpolling` instead of `/websocket` before Odoo 16)
+- free Let's Encrypt certificate, renewed automatically by certbot
+- ufw allows only SSH, 80 and 443 (allow other services yourself: `sudo ufw allow <port>/tcp`)
+- `http_interface = 127.0.0.1` and `proxy_mode = True`
+
+If no certificate can be issued (usually DNS), the install finishes with a
+warning. Fix the DNS and run `sudo certbot --nginx -d your.domain --redirect`.
+
+**odoo.conf settings** - the script asks for `http_port`, `admin_passwd`,
+`list_db`, `dbfilter` and, behind nginx, `workers`. On a public server hide the
+database manager and set the database filter. On a later run the current values
+are pre-filled, and only values you change are written. Everything else (memory
+and time limits, cron threads, logging) is left for you to edit in the file.
+
+**Daily backups** - database dump and filestore at 02:00, kept 7 days.
+
+Without nginx there is no HTTPS: Odoo stays on port 8069 over plain HTTP, so
+limit that port to trusted addresses or use a VPN.
+
+Before `odoo.conf` is changed, a copy is saved as `odoo.conf.bak-<date>`.
+Answering No in a later run does not undo what an earlier run set up.
+
+##### Create or restore the database
+
+With `list_db = False` the web database manager is off, so use the command line,
+as the Odoo user. The name must be the one you entered during the install.
+
+```bash
+cd ~/workspace/odoo{version}/odoo
+
+# New, empty database
+~/workspace/odoo{version}/venv/bin/python odoo-bin -c ../odoo.conf -d yourdb -i base --stop-after-init
+
+# Or restore an existing one (pg_dump custom format plus filestore folder)
+createdb yourdb
+pg_restore --no-owner -d yourdb yourdb.dump
+mkdir -p ~/.local/share/Odoo/filestore
+cp -a /path/to/filestore ~/.local/share/Odoo/filestore/yourdb
+```
+
+A new database starts with the login `admin` / `admin`. Change it at once. Then
+`sudo systemctl restart odoo{version}`.
+
+##### Backups
+
+```bash
+sudo systemctl start odoo{version}-backup      # back up now
+sudo journalctl -u odoo{version}-backup        # see the result
+systemctl list-timers 'odoo*'                  # next run
+```
+
+Files are written to `~/backups/odoo{version}/` of the Odoo user. **Copy them to
+another machine**: a backup on the same server is lost with the server. Test a
+restore before you rely on them.
+
+#### Custom Addons
+
+The script does not clone your own repositories. Clone them under
+`~/workspace/custom_addons/odoo{version}/`, add each folder that directly holds
+modules to `addons_path`, install their extra Python packages into the venv and
+restart the service.
 
 #### Installation User
 
@@ -118,10 +202,7 @@ create, duplicate or drop databases. Save it.
 Re-running the installer keeps an existing `odoo.conf` untouched, so your edits
 and master password survive.
 
-Two settings to review before going public:
-
-- `list_db = False` once your database exists, to hide the database manager
-- `proxy_mode = True` if you put nginx or another reverse proxy in front
+Before going public, see [production steps](#production-steps).
 
 #### Service
 
@@ -198,7 +279,9 @@ chmod +x zsh_install.sh
 ### Common Issues
 
 1. **Port already in use**: Start Odoo with a different `--http-port`
-2. **PostgreSQL auth failure**: The role password is `OE_PASSWORD` from the script (default `admin`)
+2. **PostgreSQL auth failure**: Odoo connects over the local socket with peer
+   authentication. The role password is generated at random; for a TCP
+   connection set your own with `ALTER ROLE`
 
 ## License
 
